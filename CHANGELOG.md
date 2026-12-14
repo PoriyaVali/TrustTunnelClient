@@ -18,6 +18,129 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+## [1.3.0] - 2026-11-19
+
+### Changed
+
+- Added the setup wizard to the main client binary as
+  `trusttunnel_client --setup-wizard` and removed the standalone setup wizard
+  binary. Wizard options are unchanged.
+
+## [1.3.0-rc.4] - 2026-11-18
+
+### Added
+
+- Deep links now carry the `tls_profile` setting, so a server exported with
+  a non-default TLS fingerprint imports with the same profile. The field is
+  omitted for the default `chrome` profile, the deprecated `default` alias
+  becomes `boringssl`, and an unknown value fails import and export.
+- `VpnRelay.tls_profile`: the TLS ClientHello profile for every connection
+  through the relay. When the client connects or pings through a relay, this
+  profile replaces the endpoint `tls_profile`. A zero-initialized relay keeps
+  the default `VPN_TLS_PROFILE_CHROME`. The TrustTunnel client gives its
+  relays the profile of the location, as before.
+
+### Changed
+
+- The `firefox` TLS profile now mimics the current Firefox ClientHello (Firefox 159, November 2026): it no longer offers the `ECDHE-ECDSA-AES128/256-SHA` cipher suites or the FFDHE groups, and it sends three key shares, including `secp256r1`. Updated `native_libs_common` to 8.2.1 and `dns-libs` to 2.11.0-alpha.2.
+
+### Fixed
+
+- Fixed connections being routed back through the fake upstream instead of the
+  default upstream for the VPN mode when the destination domain could not be
+  determined from the first packet and `exclusions_tcp_early_ack_enabled` was
+  enabled.
+- A tunnel through a relay now uses the relay `tls_client_random`,
+  `tls_client_random_mask` and `tls_client_random_auth_key`, as a ping
+  through the relay already did. Before, it kept the endpoint values, so the
+  relay saw a different ClientHello for the ping and for the tunnel.
+
+## [1.3.0-rc.3] - 2026-11-12
+
+### Changed
+
+- Raised the minimum supported macOS version to 12.0 because Xcode 27 cannot
+  build for older deployment targets.
+- Raised the minimum supported iOS version to 15.0 because the libc++ of Xcode 27 cannot build for older deployment targets.
+- On MIPS and MIPSel, the client now uses the mimalloc allocator.
+- The `chrome` and `chrome_canary` TLS profiles now mimic the current Chrome ClientHello (November 2026): they send the `trust_anchors` extension and GREASE in `signature_algorithms`, and `chrome_canary` no longer sends `server_padding`. Updated `native_libs_common` to 8.2.0 and `dns-libs` to 2.11.0-alpha.1-3-g3d6359be.
+- The `[endpoint].tls_profile` setting now accepts `boringssl` for the profile that sends the linked TLS library's own ClientHello instead of impersonating a browser; `default` keeps working as a deprecated alias, and the `VpnTlsProfile` enumeration member `VPN_TLS_PROFILE_DEFAULT` is renamed to `VPN_TLS_PROFILE_BORINGSSL_DEFAULT`. The enumeration now also follows the order of `ag::tls::TlsClientProfile`, which renumbers its values.
+
+### Fixed
+
+- Report a fatal `VPN_EC_AUTH_REQUIRED`,
+  `VPN_EC_CERTIFICATE_VERIFICATION_FAILED`, or
+  `VPN_EC_CERTIFICATE_NOT_YET_VALID` error in `VPN_EVENT_STATE_CHANGED`
+  when it aborts a session after the initial connect. Previously such
+  errors were lost for the `CONNECTED`, `WAITING_RECOVERY`,
+  `RECOVERING`, and `WAITING_FOR_NETWORK` states, and applications
+  received `VPN_SS_DISCONNECTED` with an empty `VpnError`.
+- Fixed the HTTP/3 upstream storing pointers to already destroyed strings in
+  `VpnError`, which made the reported disconnect error text point to freed
+  memory; the QUIC error code and the `input()` error are now logged at `INFO`
+  instead of being reported in the error text.
+- The HTTP/3 upstream no longer writes the proxy credentials of a CONNECT
+  request to the debug log, an idle UDP socket now reports a timeout once per
+  timeout period instead of on every timer tick, and the debug messages at the
+  start of a TLS or QUIC handshake now show the TLS profile and the socket id.
+- Fixed event loop finalization: task finalizers are no longer called while holding the loop lock, tasks submitted during finalization are finalized immediately, and deferred tasks are destroyed before finalization is published.
+
+## [1.3.0-rc.2] - 2026-10-21
+
+### Added
+
+- Added deep-link encoding to the platform adapters: Android `DeepLink.encode`, Apple
+  `TrustTunnelDeepLink.encodeDeeplink:error:`, and Windows `trusttunnel_encode_deeplink`
+  now wrap `trusttunnel_deeplink_encode`, converting an `[endpoint]` TOML section into a
+  `tt://` deep-link URI.
+
+### Fixed
+
+- Propagate destination closes of idle SOCKS5 connections to the client immediately instead of
+  waiting for new client data, which previously made clients reuse zombie connections and lose
+  requests written into them
+- Fixed a deadlock between `vpn_listen()`/`vpn_get_socks_listener_address()` and VPN event handlers: synchronous dispatch now releases the caller's lock while waiting.
+
+## [1.3.0-rc.1] - 2026-10-15
+
+### Added
+
+- Added `client_random_auth_key` configuration parameter. When set, part of the TLS `client_random` is derived from this key, the SNI, and other random bytes using the HKDF-SHA256 + AES-128 algorithm, and fed to `SSL_set_custom_client_random`. This allows TLS authentication via key-derived `client_random`.
+- Added the `--export-deeplink` option to the CLI client. It prints the configured endpoint as a `tt://` deep-link, including the server name and DNS upstreams, so the endpoint can be imported into other TrustTunnel clients. The server name can be overridden with `--name`. The certificate is embedded only when it cannot be verified with the system certificate store. The endpoint `name` is now preserved by the setup wizard as well.
+- Added the `chrome_canary` value for the `[endpoint].tls_profile` setting, which mimics the Chrome Canary TLS ClientHello.
+- Added an option to fall into recovery in case of a failed initial connection for `TrustTunnelClient` and platform adapters.
+- New Apple-only `VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION` event, raised when the process may be missing the Local
+  Network permission. This is required if we need to query a DNS resolver on the local network: either because it was
+  configured by the user, or because it was determined as the "system" resolver, and we need to resolve an exclusion
+  host. The application should guide the user through the permission process.
+
+### Fixed
+
+- A TUN device that fails unrecoverably (for example `EBADFD` after the
+  descriptor is lost) no longer spins the event loop: the read event is removed
+  instead of being left armed on a descriptor that reports itself readable
+  forever, which produced one error log line per iteration at roughly 20 MB/s.
+
+## [1.3.0-beta.1] - 2026-09-29
+
+### Added
+
+- Configurable TLS ClientHello fingerprint per endpoint via the `[endpoint].tls_profile`
+  setting (`chrome`, `safari`, `firefox`, `okhttp`, `openssl`, `default`). Defaults to
+  `chrome`, preserving the previous behavior.
+- Introduce windows platform adapter
+- Added pipe client authentication for the Windows adapter.
+
+### Changed
+
+- Improved Windows adapter stability.
+- Migrated TLS ClientHello construction (`make_ssl`) to the shared NativeLibsCommon
+  `ag::tls::make_ssl` implementation.
+
+### Fixed
+
+- Fixed a crash in the location pinger when an in-progress HTTP/3 ping connection is torn down while the network is unavailable.
+
 ## [1.1.11] - 2026-10-07
 
 ### Added
@@ -26,36 +149,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and a new VPN error code for "endpoint certificate is not yet valid". The intention is to
   help the application to identify and warn the user of a possibly incorrectly set wall clock.
     - See `ag::VpnVerifyCertificateResult`, `ag::VpnErrorCode::VPN_EC_CERTIFICATE_NOT_YET_VALID`.
-
-## [1.1.10] - 2026-10-02
-
-### Fixed
-
-- Linux network monitor: a stale default route through a re-enumerated (dead) interface is no longer selected.
-
-## [1.1.9] - 2026-10-01
-
-### Fixed
-
-- Fixed TLS certificate parsing with OpenSSL 4.0.2
-
-## [1.1.8] - 2026-09-29
-
-### Changed
-
-- On MIPS, OpenSSL 4.0.2 now replaces the quictls build of OpenSSL 3.1.5, and QUIC is handled by ngtcp2's OpenSSL backend instead of the patched quictls fork.
-
-## [1.1.7] - 2026-09-24
-
-### Changed
-
-- Update `dns-libs` to 2.10.2 and `native-libs-common` to 8.1.52
-
-## [1.1.6] - 2026-09-18
-
-### Fixed
-
-- Fixed a crash in the location pinger when an in-progress HTTP/3 ping connection is torn down while the network is unavailable.
 
 ## [1.1.5] - 2026-09-02
 
@@ -467,13 +560,13 @@ For this purpose, new event `VPN_EVENT_CONNECTION_INFO` was introduced in `VpnEv
 
 - VpnLibs is now open-source.
 
-[Unreleased]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.11...HEAD
-[1.1.11]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.10...v1.1.11
-[1.1.10]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.9...v1.1.10
-[1.1.9]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.8...v1.1.9
-[1.1.8]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.7...v1.1.8
-[1.1.7]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.6...v1.1.7
-[1.1.6]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.5...v1.1.6
+[Unreleased]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0-rc.4...v1.3.0
+[1.3.0-rc.4]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0-rc.3...v1.3.0-rc.4
+[1.3.0-rc.3]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0-rc.2...v1.3.0-rc.3
+[1.3.0-rc.2]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0-rc.1...v1.3.0-rc.2
+[1.3.0-rc.1]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.3.0-beta.1...v1.3.0-rc.1
+[1.3.0-beta.1]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.5...v1.3.0-beta.1
 [1.1.5]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.4...v1.1.5
 [1.1.4]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.1.3...v1.1.4
 [1.0.63]: https://github.com/TrustTunnel/TrustTunnelClient/compare/v1.0.62...v1.0.63

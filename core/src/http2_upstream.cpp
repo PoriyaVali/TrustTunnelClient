@@ -380,7 +380,7 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
     case TCP_SOCKET_EVENT_READABLE: {
         constexpr size_t READ_BUDGET = 64;
         TcpSocket *socket = upstream->m_socket.get();
-        for (size_t i = 0; i < READ_BUDGET && tcp_socket_is_read_enabled(socket); ++i) {
+        for (size_t i = 0; i < READ_BUDGET; ++i) {
             tcp_socket::PeekResult result = tcp_socket_peek(socket);
             if (std::holds_alternative<tcp_socket::NoData>(result)) {
                 break;
@@ -389,6 +389,12 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
             if (std::holds_alternative<tcp_socket::Eof>(result)) {
                 log_upstream(upstream, dbg, "Got EOF from endpoint");
                 upstream->close_session_inner(std::nullopt);
+                break;
+            }
+
+            // A pending EOF is handled above: reads may be disabled with nothing guaranteed
+            // to re-enable them, so the EOF must not be gated on that.
+            if (!tcp_socket_is_read_enabled(socket)) {
                 break;
             }
 
@@ -518,9 +524,12 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
     U8View client_random_data{config->endpoint->tls_client_random.data, config->endpoint->tls_client_random.size};
     U8View client_random_mask{
             config->endpoint->tls_client_random_mask.data, config->endpoint->tls_client_random_mask.size};
+    U8View client_random_auth_key{
+            config->endpoint->tls_client_random_auth_key.data, config->endpoint->tls_client_random_auth_key.size};
     SslPtr ssl;
     if (auto r = make_ssl(verify_callback, this, {TCP_TLS_ALPN_PROTOS, std::size(TCP_TLS_ALPN_PROTOS)},
-                config->endpoint->name, /*quic*/ MSPT_TLS, endpoint_data, client_random_data, client_random_mask);
+                config->endpoint->name, /*quic*/ MSPT_TLS, endpoint_data, client_random_data, client_random_mask,
+                client_random_auth_key, to_tls_client_profile(config->endpoint->tls_profile));
             std::holds_alternative<SslPtr>(r)) {
         ssl = std::move(std::get<SslPtr>(r));
     } else {

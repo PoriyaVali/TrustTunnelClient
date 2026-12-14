@@ -39,8 +39,9 @@ TrustTunnelClient::~TrustTunnelClient() {
     }
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect(ListenerSettings listener_settings) {
-    return connect_impl(std::move(listener_settings));
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect(
+        ListenerSettings listener_settings, ConnectOptions options) {
+    return connect_impl(std::move(listener_settings), options);
 }
 
 int TrustTunnelClient::disconnect() {
@@ -108,7 +109,8 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::set_system_dns()
     return {};
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(ListenerSettings listener_settings) {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(
+        ListenerSettings listener_settings, ConnectOptions options) {
     VpnSettings settings = {
             .handler = {static_vpn_handler, this},
             .mode = m_config.mode,
@@ -129,7 +131,7 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(Lis
         return make_error(ConnectResultError{}, "Failed on create VPN instance");
     }
 
-    auto r = vpn_runner(std::move(listener_settings));
+    auto r = vpn_runner(std::move(listener_settings), options);
 
     if (r) {
         disconnect();
@@ -137,8 +139,9 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(Lis
     return r;
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(ListenerSettings listener_settings) {
-    if (auto r = connect_to_server(); r) {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(
+        ListenerSettings listener_settings, ConnectOptions options) {
+    if (auto r = connect_to_server(options); r) {
         return r;
     }
     VpnListener *listener = std::holds_alternative<TrustTunnelConfig::TunListener>(m_config.listener)
@@ -171,7 +174,7 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(Liste
     return {};
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_server() {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_server(ConnectOptions options) {
     std::vector<VpnEndpoint> endpoints;
     std::vector<VpnRelay> relays;
     std::vector<std::string> hostnames;
@@ -246,11 +249,16 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
         if (target.is_relay) {
             // Use only the first resolved address for relay
             auto &relay = relays.emplace_back(resolved.front());
+            // A relay connection used the endpoint profile before relays had their own one: keep it.
+            relay.tls_profile = m_config.location.tls_profile;
             if (!m_config.location.client_random.empty()) {
                 copy_to_c_buffer(relay.tls_client_random, m_config.location.client_random);
             }
             if (!m_config.location.client_random_mask.empty()) {
                 copy_to_c_buffer(relay.tls_client_random_mask, m_config.location.client_random_mask);
+            }
+            if (!m_config.location.client_random_auth_key.empty()) {
+                copy_to_c_buffer(relay.tls_client_random_auth_key, m_config.location.client_random_auth_key);
             }
             continue;
         }
@@ -260,12 +268,16 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
                     .name = hostnames[target.host_index].c_str(),
                     .remote_id = remote_ids[target.host_index].c_str(),
                     .has_ipv6 = m_config.location.has_ipv6,
+                    .tls_profile = m_config.location.tls_profile,
             });
             if (!m_config.location.client_random.empty()) {
                 copy_to_c_buffer(last_el.tls_client_random, m_config.location.client_random);
             }
             if (!m_config.location.client_random_mask.empty()) {
                 copy_to_c_buffer(last_el.tls_client_random_mask, m_config.location.client_random_mask);
+            }
+            if (!m_config.location.client_random_auth_key.empty()) {
+                copy_to_c_buffer(last_el.tls_client_random_auth_key, m_config.location.client_random_auth_key);
             }
         }
     }
@@ -292,6 +304,11 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
                                             .attempts = UINT32_MAX,
                                     },
                             .anti_dpi = m_config.location.anti_dpi,
+                    },
+            .retry_info =
+                    {
+                            .policy =
+                                    options.fall_into_recovery ? VPN_CRP_FALL_INTO_RECOVERY : VPN_CRP_SEVERAL_ATTEMPTS,
                     },
     };
 
@@ -532,6 +549,11 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
                 });
         break;
     }
+#ifdef __APPLE__
+    case VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION:
+        // do nothing
+        break;
+#endif // __APPLE__
     case VPN_EVENT_CONNECTION_INFO:
         auto *info = (VpnConnectionInfoEvent *) data;
         if (m_callbacks.connection_info_handler) {

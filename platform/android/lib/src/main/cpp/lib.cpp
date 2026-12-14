@@ -184,13 +184,16 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_adguard_trusttunnel_VpnClient_create
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_adguard_trusttunnel_VpnClient_startNative(
-        JNIEnv *env, jobject thiz, jlong native_ptr, jint tun_fd) {
+        JNIEnv *env, jobject thiz, jlong native_ptr, jint tun_fd, jboolean fall_into_recovery) {
     if (!native_ptr) {
         errlog(g_logger, "Nothing to start, create VpnClient first");
         return (jboolean) false;
     }
     auto ctx = (VpnCtx *) native_ptr;
 
+    ag::TrustTunnelClient::ConnectOptions options{
+            .fall_into_recovery = fall_into_recovery != JNI_FALSE,
+    };
     // No TUN (a negative fd): let the config's listener decide. A `[listener.socks]` config then
     // gets its local SOCKS5 proxy, which only `AutoSetup` can create - how an app measures a node
     // end to end, through the protocol, without a VPN. A TUN config without a fd still fails,
@@ -201,7 +204,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_adguard_trusttunnel_VpnClient_sta
     } else {
         listener = ag::TrustTunnelClient::AutoSetup{};
     }
-    auto error = ctx->get_native_client().connect(std::move(listener));
+    auto error = ctx->get_native_client().connect(std::move(listener), options);
     if (error) {
         errlog(g_logger, "Failed to connect: {}", error->pretty_str());
         return (jboolean) false;

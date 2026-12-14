@@ -111,6 +111,10 @@ struct ConnectingVpnManagerTest : MockedTest {
         case VPN_EVENT_TUNNEL_CONNECTION_CLOSED:
         case VPN_EVENT_CONNECTION_INFO:
             break;
+#ifdef __APPLE__
+        case VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION:
+            break;
+#endif // __APPLE__
         case VPN_EVENT_STATE_CHANGED: {
             auto *event = (VpnStateChangedEvent *) data;
             self->session_state = event->state;
@@ -491,6 +495,8 @@ TEST_F(ConnectedVpnManagerTest, RecoveryStateResetAfterFatalDisconnect) {
     VpnError error = {.code = VPN_EC_AUTH_REQUIRED, .text = "fatal"};
     raise_client_event(vpn_client::EVENT_ERROR, &error);
     ASSERT_TRUE(wait_state(VPN_SS_DISCONNECTED));
+    ASSERT_EQ(VPN_EC_AUTH_REQUIRED, vpn_error.code);
+    ASSERT_STREQ("fatal", vpn_error.text);
 
     // The recovery state must be clean: zero attempts and no pending recovery task.
     ASSERT_EQ(0u, vpn->recovery.attempts);

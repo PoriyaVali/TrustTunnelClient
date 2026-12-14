@@ -12,6 +12,7 @@
 #include "net/utils.h"
 #include "vpn/utils.h"
 
+#include <magic_enum/magic_enum.hpp>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
 #include <openssl/rand.h>
@@ -36,7 +37,7 @@ TEST(NetUtils, RetrieveSystemDnsServers) {
 
 #endif // _WIN32
 
-static std::vector<uint8_t> prepare_client_hello(const char *sni);
+static std::vector<uint8_t> prepare_client_hello(const char *sni, ag::tls::TlsClientProfile profile, bool with_alpn);
 static std::list<std::vector<uint8_t>> prepare_quic_initials_ngtcp2(const char *sni);
 
 struct TestDatum {
@@ -44,23 +45,101 @@ struct TestDatum {
     std::vector<std::string> allowed_fingerprints;
 };
 
-// Fingerprint: Chrome 150.0.7871.129 (Official Build) (arm64), source: Wireshark.
+// Fingerprint: Chrome stable (captured November 2026), no session resumption, source: Wireshark.
 static const TestDatum TEST_DATA_TCP[] = {
-        {"example.org", {"t13d1516h2_8daaf6152771_806a8c22fdea"}},
+        {"example.org", {"t13d1517h2_8daaf6152771_cb7bf5808d99"}},
 };
 
-// Fingerprint: Version 135.0.7049.85 (Official Build) (arm64), source: Wireshark.
+// Fingerprint: Chrome 135.0.7049.85 (Official Build) (arm64), source: Wireshark,
+// plus the `trust_anchors` extension that the native_libs_common 8.2.0 Chrome profile also sends over QUIC.
 static const TestDatum TEST_DATA_QUIC[] = {
-        {"example.org", {"q13d0311h3_55b375c5d22e_653d80c3fe9d"}},
+        {"example.org", {"q13d0312h3_55b375c5d22e_178839b6cec1"}},
 };
 
 TEST(NetUtils, JA4Tcp) {
     ag::vpn_post_quantum_group_set_enabled(true);
     for (const auto &[sni, fingerprints] : TEST_DATA_TCP) {
-        auto client_hello = prepare_client_hello(sni.c_str());
+        auto client_hello = prepare_client_hello(sni.c_str(), ag::tls::TlsClientProfile::CHROME, /*with_alpn*/ true);
         auto fingerprint = ag::ja4::compute({client_hello.data(), client_hello.size()}, /*quic*/ false);
         ASSERT_NE(fingerprints.end(), std::find(fingerprints.begin(), fingerprints.end(), fingerprint)) << fingerprint;
     }
+}
+
+// Drives make_ssl() for each configurable TLS fingerprint profile and pins the resulting JA4.
+// Verifies both the NLC make_ssl migration and that the linked BoringSSL carries the
+// browser-imitation patches. References captured from wreq / openssl s_client (see
+// native-libs-common tls/test/make_ssl_test.cpp).
+TEST(NetUtils, JA4TlsProfiles) {
+    ag::vpn_post_quantum_group_set_enabled(true);
+    struct Case {
+        ag::tls::TlsClientProfile profile;
+        const char *name;
+        const char *expected;
+        bool with_alpn;
+    };
+    const Case cases[] = {
+            {ag::tls::TlsClientProfile::CHROME, "Chrome", "t13d1517h2_8daaf6152771_cb7bf5808d99", true},
+            {ag::tls::TlsClientProfile::CHROME_CANARY, "Canary", "t13d1517h2_8daaf6152771_cb7bf5808d99", true},
+            {ag::tls::TlsClientProfile::SAFARI, "Safari", "t13d2013h2_a09f3c656075_7f0f34a4126d", true},
+            // Reference captured from Firefox 159.0.1 (November 2026).
+            {ag::tls::TlsClientProfile::FIREFOX, "Firefox", "t13d1517h2_8daaf6152771_3cbfd9057e0d", true},
+            {ag::tls::TlsClientProfile::OKHTTP, "OkHttp", "t13d1613h2_46e7e9700bed_eca864cca44a", true},
+            // The default openssl s_client sends no ALPN, so its JA4 is measured without one.
+            {ag::tls::TlsClientProfile::OPENSSL_DEFAULT, "OpenSSL", "t13d301100_1d37bd780c83_8e6e362c5eac", false},
+    };
+    for (const auto &c : cases) {
+        auto client_hello = prepare_client_hello("example.org", c.profile, c.with_alpn);
+        auto fingerprint = ag::ja4::compute({client_hello.data(), client_hello.size()}, /*quic*/ false);
+        fprintf(stderr, "[JA4 %-8s] %s\n", c.name, fingerprint.c_str());
+        EXPECT_EQ(c.expected, fingerprint) << c.name;
+    }
+}
+
+TEST(NetUtils, ToTlsClientProfile) {
+    EXPECT_EQ(ag::tls::TlsClientProfile::CHROME, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_CHROME));
+    EXPECT_EQ(ag::tls::TlsClientProfile::CHROME_CANARY, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_CHROME_CANARY));
+    EXPECT_EQ(ag::tls::TlsClientProfile::SAFARI, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_SAFARI));
+    EXPECT_EQ(ag::tls::TlsClientProfile::FIREFOX, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_FIREFOX));
+    EXPECT_EQ(ag::tls::TlsClientProfile::OKHTTP, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_OKHTTP));
+    EXPECT_EQ(
+            ag::tls::TlsClientProfile::OPENSSL_DEFAULT, ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_OPENSSL_DEFAULT));
+    EXPECT_EQ(ag::tls::TlsClientProfile::BORINGSSL_DEFAULT,
+            ag::to_tls_client_profile(ag::VPN_TLS_PROFILE_BORINGSSL_DEFAULT));
+}
+
+TEST(NetUtils, RelayCloneKeepsTheTlsProfile) {
+    ag::VpnRelay relay{};
+    relay.tls_profile = ag::VPN_TLS_PROFILE_SAFARI;
+
+    ag::AutoVpnRelay clone = ag::vpn_relay_clone(&relay);
+    EXPECT_EQ(clone->tls_profile, ag::VPN_TLS_PROFILE_SAFARI);
+
+    // A zero-initialized relay has the default profile.
+    ag::VpnRelay empty{};
+    ag::AutoVpnRelay zero = ag::vpn_relay_clone(&empty);
+    EXPECT_EQ(zero->tls_profile, ag::VPN_TLS_PROFILE_CHROME);
+}
+
+TEST(NetUtils, SslGetTlsClientProfileName) {
+    static constexpr uint8_t ALPN[] = {2, 'h', '2'};
+    for (auto type : {ag::MSPT_TLS, ag::MSPT_NGTCP2}) {
+        for (auto profile : {ag::tls::TlsClientProfile::CHROME, ag::tls::TlsClientProfile::FIREFOX,
+                     ag::tls::TlsClientProfile::BORINGSSL_DEFAULT}) {
+            auto r = ag::make_ssl(
+                    nullptr, nullptr, {ALPN, std::size(ALPN)}, "example.org", type, {}, {}, {}, {}, profile);
+            ASSERT_TRUE(std::holds_alternative<ag::SslPtr>(r)) << std::get<std::string>(r);
+            EXPECT_EQ(
+                    magic_enum::enum_name(profile), ag::ssl_get_tls_client_profile_name(std::get<ag::SslPtr>(r).get()));
+        }
+    }
+
+    // An SSL object that make_ssl() did not create has no profile
+    ag::DeclPtr<SSL_CTX, SSL_CTX_free> ctx{SSL_CTX_new(TLS_client_method())};
+    ASSERT_NE(nullptr, ctx);
+    ag::SslPtr ssl{SSL_new(ctx.get())};
+    ASSERT_NE(nullptr, ssl);
+    EXPECT_EQ("unknown", ag::ssl_get_tls_client_profile_name(ssl.get()));
+    EXPECT_EQ("unknown", ag::ssl_get_tls_client_profile_name(nullptr));
 }
 
 // Capture TLS handshake bytes from BoringSSL QUIC callbacks
@@ -124,7 +203,8 @@ TEST(NetUtils, JA4Ngtcp2Quic) {
 TEST(NetUtils, JA4Ngtcp2ClientHelloSize) {
     ag::vpn_post_quantum_group_set_enabled(true);
     static constexpr uint8_t H3_ALPN[] = {2, 'h', '3'};
-    auto r = ag::make_ssl(nullptr, nullptr, {H3_ALPN, std::size(H3_ALPN)}, "example.org", ag::MSPT_NGTCP2);
+    auto r = ag::make_ssl(nullptr, nullptr, {H3_ALPN, std::size(H3_ALPN)}, "example.org", ag::MSPT_NGTCP2, {}, {}, {},
+            {}, ag::tls::TlsClientProfile::CHROME);
     ASSERT_TRUE(std::holds_alternative<ag::SslPtr>(r)) << "make_ssl(MSPT_NGTCP2) failed";
     auto &ssl = std::get<ag::SslPtr>(r);
 
@@ -141,16 +221,16 @@ TEST(NetUtils, JA4Ngtcp2ClientHelloSize) {
     ASSERT_FALSE(capture.initial_data.empty()) << "No TLS data was captured";
 
     auto fingerprint = ag::ja4::compute({capture.initial_data.data(), capture.initial_data.size()}, /*quic*/ true);
-    // Expected to match Chrome 135 QUIC fingerprint, same as JA4Quic test
-    EXPECT_EQ("q13d0311h3_55b375c5d22e_653d80c3fe9d", fingerprint) << "Ngtcp2 fingerprint mismatch";
+    // Expected to match the Chrome QUIC fingerprint, same as the JA4Ngtcp2Quic test
+    EXPECT_EQ("q13d0312h3_55b375c5d22e_178839b6cec1", fingerprint) << "Ngtcp2 fingerprint mismatch";
 }
 
-std::vector<uint8_t> prepare_client_hello(const char *sni) {
+std::vector<uint8_t> prepare_client_hello(const char *sni, ag::tls::TlsClientProfile profile, bool with_alpn) {
     static constexpr uint8_t HTTP2_ALPN[] = {2, 'h', '2'};
-    ag::SslPtr ssl;
-    auto r = ag::make_ssl(nullptr, nullptr, {HTTP2_ALPN, std::size(HTTP2_ALPN)}, sni, ag::MSPT_TLS);
+    ag::U8View alpn = with_alpn ? ag::U8View{HTTP2_ALPN, std::size(HTTP2_ALPN)} : ag::U8View{};
+    auto r = ag::make_ssl(nullptr, nullptr, alpn, sni, ag::MSPT_TLS, {}, {}, {}, {}, profile);
     assert(std::holds_alternative<ag::SslPtr>(r));
-    ssl = std::move(std::get<ag::SslPtr>(r));
+    ag::SslPtr ssl = std::move(std::get<ag::SslPtr>(r));
     SSL_set0_wbio(ssl.get(), BIO_new(BIO_s_mem()));
     SSL_connect(ssl.get());
     std::vector<uint8_t> initial;
@@ -169,7 +249,8 @@ struct Ngtcp2TestCtx {
 
 std::list<std::vector<uint8_t>> prepare_quic_initials_ngtcp2(const char *sni) {
     static constexpr uint8_t H3_ALPN[] = {2, 'h', '3'};
-    auto r = ag::make_ssl(nullptr, nullptr, {H3_ALPN, std::size(H3_ALPN)}, sni, ag::MSPT_NGTCP2);
+    auto r = ag::make_ssl(nullptr, nullptr, {H3_ALPN, std::size(H3_ALPN)}, sni, ag::MSPT_NGTCP2, {}, {}, {}, {},
+            ag::tls::TlsClientProfile::CHROME);
     assert(std::holds_alternative<ag::SslPtr>(r));
     ag::SslPtr ssl = std::move(std::get<ag::SslPtr>(r));
 
