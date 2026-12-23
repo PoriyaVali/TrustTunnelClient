@@ -77,7 +77,7 @@ static constexpr FsmTransitionEntry TRANSITION_TABLE[] = {
         {VPN_SS_WAITING_RECOVERY, CE_NETWORK_CHANGE,      network_lost,             do_disconnect,          VPN_SS_WAITING_FOR_NETWORK, raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_NETWORK_CHANGE,      Fsm::OTHERWISE,           run_ping,               VPN_SS_RECOVERING,       raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_DO_RECOVERY,         need_to_ping_on_recovery, run_ping,               VPN_SS_RECOVERING,       raise_state},
-        {VPN_SS_WAITING_RECOVERY, CE_DO_RECOVERY,         Fsm::OTHERWISE,           connect_client,         VPN_SS_RECOVERING,       raise_state},
+        {VPN_SS_WAITING_RECOVERY, CE_DO_RECOVERY,         Fsm::OTHERWISE,           reconnect_client,       VPN_SS_RECOVERING,       raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_CLIENT_DISCONNECTED, is_fatal_error,           disconnect_with_error,  VPN_SS_DISCONNECTED,     raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_CLIENT_DISCONNECTED, Fsm::OTHERWISE,           Fsm::DO_NOTHING,        Fsm::SAME_TARGET_STATE,  Fsm::DO_NOTHING},
         {VPN_SS_WAITING_RECOVERY, CE_ABANDON_ENDPOINT,    is_fatal_error,           do_disconnect,          VPN_SS_DISCONNECTED,     raise_state},
@@ -251,6 +251,10 @@ static bool need_to_ping_on_recovery(const void *ctx, void *) {
     if (vpn->network_changed_before_recovery) {
         return true;
     }
+    if (vpn->client.upstream_config.main_protocol.type == VPN_UP_HTTP3) {
+        // only a ping establishes a QUIC connection, without it the lost session would be replaced with an HTTP/2 one
+        return true;
+    }
 
     auto now = SteadyClock::now();
     return now - vpn->recovery.time.start_ts >= Millis{vpn->upstream_config->recovery.location_update_period_ms};
@@ -401,13 +405,25 @@ void prepare_for_recovery_nc(void *ctx, void *) {
     prepare_for_recovery(ctx, nullptr);
 }
 
+/**
+ * Get the time limit for one attempt to restore the session.
+ * An attempt begun while the network was silently dropping everything is lost even if the network works again,
+ * so it must not delay the next one for the whole `timeout_ms`. But a slow network needs at least as much time
+ * for connecting as for a ping.
+ */
+static Millis get_recovery_attempt_timeout(const Vpn *vpn) {
+    Millis timeout =
+            std::max(vpn->recovery.time.between_attempts, Millis{vpn->upstream_config->location_ping_timeout_ms});
+    return std::min(timeout, Millis{vpn->upstream_config->timeout_ms});
+}
+
 static void reconnect_client(void *ctx, void *) {
     Vpn *vpn = (Vpn *) ctx;
     log_vpn(vpn, trace, "...");
 
     vpn->disconnect_client();
 
-    run_client_connect(vpn, std::min(vpn->recovery.time.between_attempts, Millis{vpn->upstream_config->timeout_ms}));
+    run_client_connect(vpn, get_recovery_attempt_timeout(vpn));
 
     log_vpn(vpn, trace, "Done");
 }

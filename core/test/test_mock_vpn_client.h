@@ -38,6 +38,7 @@ struct MockedVpnClient {
     std::vector<completed_connect_request_t> completed_connect_requests;
     std::vector<uint64_t> rejected_connect_requests;
     std::vector<uint64_t> reset_connections;
+    std::optional<ag::Millis> last_connect_timeout;
     bool is_dropping_non_app_initiated_dns_queries = false;
 
     bool wait_called(ClientMethodId method, std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
@@ -61,6 +62,7 @@ struct MockedVpnClient {
         this->completed_connect_requests.clear();
         this->rejected_connect_requests.clear();
         this->reset_connections.clear();
+        this->last_connect_timeout.reset();
     }
 };
 
