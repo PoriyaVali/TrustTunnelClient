@@ -16,6 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed healthy sessions over HTTP/2 being dropped during uploads over a slow
+  connection (on Linux and Android): the connection is no longer considered
+  dead while it is still delivering the data. Also, if an additional connection
+  to the endpoint is dead, only that connection is dropped, not the session.
+- Fixed slow recovery of a session after the network silently stopped passing
+  packets. An endpoint which stays silent for 5 seconds while it is being used
+  is now checked at once, an attempt to restore the session is limited by the
+  location ping timeout (it used to take the whole `timeout_ms`, 30 seconds by
+  default), and an HTTP/3 session is restored over HTTP/3 instead of HTTP/2.
+- Fixed a crash of the Android client on start if its configuration is not valid
+  TOML.
+
 ### Security
 
 ## [1.3.0] - 2026-11-19

@@ -51,6 +51,9 @@ private:
         event_loop::AutoTaskId timeout_task_id;
         VpnError error = {};
         bool need_result = true;
+        SteadyClock::time_point waiting_since = {}; // when the endpoint was last known not to have got the request
+        uint64_t acked_bytes = 0;                   // how much data it had acknowledged by then
+        uint64_t request_offset = 0;                // how much data it must acknowledge before getting the request
     };
 
     DeclPtr<HttpSession, &http_session_close> m_session;
@@ -121,6 +124,10 @@ private:
     static int send_data_callback(ServerUpstream *upstream, uint64_t stream_id, U8View data);
     static void consume_callback(ServerUpstream *upstream, uint64_t stream_id, size_t size);
     void report_health_check_error(bool need_result, VpnError error);
+    /** Schedule the next `on_health_check_timeout` */
+    void schedule_health_check_timeout(HealthCheckInfo &info);
+    /** Report an error if the endpoint has had enough time to respond to the health check request */
+    void on_health_check_timeout();
 };
 
 } // namespace ag

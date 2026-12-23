@@ -16,8 +16,9 @@ VpnClient::~VpnClient() = default;
 VpnError VpnClient::init(const VpnSettings *) {
     return {};
 }
-VpnError VpnClient::connect(vpn_client::EndpointConnectionConfig config, std::optional<Millis>) {
+VpnError VpnClient::connect(vpn_client::EndpointConnectionConfig config, std::optional<Millis> timeout) {
     this->upstream_config = std::move(config);
+    test_mock::g_client.last_connect_timeout = timeout;
     test_mock::g_client.notify_called(test_mock::CMID_CONNECT);
     return test_mock::g_client.error;
 }

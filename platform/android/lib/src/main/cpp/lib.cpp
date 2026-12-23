@@ -163,11 +163,16 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_adguard_trusttunnel_VpnClient_create
         return 0;
     }
 
-    std::string_view conf = env->GetStringUTFChars(config, nullptr);
-    toml::parse_result parse_result = toml::parse(conf);
+    const char *config_chars = env->GetStringUTFChars(config, nullptr);
+    if (!config_chars) {
+        errlog(g_logger, "Failed to get configuration string");
+        return 0;
+    }
+    toml::parse_result parse_result = toml::parse(config_chars);
+    env->ReleaseStringUTFChars(config, config_chars);
     if (!parse_result) {
         errlog(g_logger, "Failed to parse configuration: {}", parse_result.error().description());
-        return 1;
+        return 0; // the caller takes any other value for a pointer to the created client
     }
     auto trusttunnel_config = ag::TrustTunnelConfig::build_config(parse_result);
     if (!trusttunnel_config) {

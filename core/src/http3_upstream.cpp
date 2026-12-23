@@ -97,7 +97,7 @@ bool Http3Upstream::init(VpnClient *vpn, ServerHandler handler) {
 void Http3Upstream::deinit() {
 }
 
-bool Http3Upstream::open_session(std::optional<Millis>) {
+bool Http3Upstream::open_session(std::optional<Millis> timeout) {
     if (m_state != H3US_IDLE) {
         log_upstream(this, err, "Invalid upstream state: {}", magic_enum::enum_name(m_state));
         assert(0);
@@ -110,6 +110,7 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
     const vpn_client::EndpointConnectionConfig &upstream_config = this->vpn->upstream_config;
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     const VpnHttp3UpstreamConfig &h3_config = this->PROTOCOL_CONFIG->http3;
+    const Millis handshake_timeout = timeout.value_or(upstream_config.timeout);
 
     // Let the connection live long enough to perform a health check.
     m_max_idle_timeout = 2 * (upstream_config.timeout + upstream_config.health_check_timeout);
@@ -124,7 +125,7 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
     m_h3_settings.max_stream_window = QUIC_STREAM_WINDOW_SIZE;
 
     // Handoff — reuse connection pre-established by ping
-    if (this->vpn->quic_connector->client) {
+    if (this->vpn->quic_connector != nullptr && this->vpn->quic_connector->client) {
         m_h3_client = std::move(this->vpn->quic_connector->client);
         std::vector<uint8_t> first_packet = std::move(this->vpn->quic_connector->first_packet);
         m_ssl_object = m_h3_client->get_ssl(); // non-owning; Http3Client owns SSL
@@ -158,6 +159,7 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
 
         udp_socket_set_timeout(m_socket.get(), upstream_config.timeout);
         m_state = H3US_ESTABLISHING;
+        schedule_handshake_timeout(handshake_timeout);
 
         // Feed the saved first server datagram on the next event loop iteration so that
         // SERVER_EVENT_SESSION_OPENED is not raised synchronously from this function.
@@ -238,7 +240,24 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
     }
 
     m_state = H3US_ESTABLISHING;
+    schedule_handshake_timeout(handshake_timeout);
     return true;
+}
+
+void Http3Upstream::schedule_handshake_timeout(Millis timeout) {
+    // The UDP socket's own timeout does not fit, as it is prolonged by every retransmission of the handshake.
+    m_handshake_timeout_task_id = event_loop::schedule(this->vpn->parameters.ev_loop,
+            {
+                    this,
+                    [](void *arg, TaskId) {
+                        auto *self = (Http3Upstream *) arg;
+                        self->m_handshake_timeout_task_id.release();
+                        log_upstream(self, dbg, "QUIC handshake has timed out");
+                        self->close_session_inner(VpnError{
+                                ag::utils::AG_ETIMEDOUT, evutil_socket_error_to_string(ag::utils::AG_ETIMEDOUT)});
+                    },
+            },
+            timeout);
 }
 
 void Http3Upstream::process_handoff_packet(U8View packet) {
@@ -305,6 +324,7 @@ void Http3Upstream::close_session() {
     m_retriable_tcp_requests.clear();
     m_closing_connections.clear();
     m_open_session_task_id.reset();
+    m_handshake_timeout_task_id.reset();
     m_complete_read_task_id.reset();
     m_notify_sent_task_id.reset();
     m_close_connections_task_id.reset();
@@ -689,6 +709,7 @@ http::Http3Client::Callbacks Http3Upstream::make_upstream_callbacks(Http3Upstrea
 void Http3Upstream::on_handshake_completed(void *arg) {
     auto *self = (Http3Upstream *) arg;
     log_upstream(self, dbg, "Handshake completed");
+    self->m_handshake_timeout_task_id.reset();
 
     if (self->m_ssl_object) {
         self->m_kex_group_nid = SSL_get_negotiated_group((SSL *) self->m_ssl_object);

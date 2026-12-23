@@ -197,6 +197,21 @@ struct ConnectingVpnManagerTest : MockedTest {
         vpn->client.parameters.handler.func(vpn->client.parameters.handler.arg, e, data);
     }
 
+    // Finish the ongoing location ping as if the first endpoint answered it
+    void answer_ping(bool is_quic) {
+        LocationsPingerResult result{
+                .id = vpn->upstream_config->location.id,
+                .ping_ms = 10,
+                .endpoint = ENDPOINTS.data(),
+                .is_quic = is_quic,
+                .conn_state = is_quic ? new QuicConnectorResult{} : nullptr,
+        };
+        auto &pinger_start_info = g_infos[test_mock::IDX_LOCATIONS_PINGER_START];
+        ASSERT_TRUE(pinger_start_info.wait_called(Millis{0})) << "no ping is going on";
+        auto handler = pinger_start_info.get_arg<LocationsPingerHandler>(1);
+        handler.func(handler.arg, &result);
+    }
+
     // Drive a `CE_NETWORK_CHANGE` through the event loop.
     // `vpn_notify_network_change` can't be used here because it requires the loop to be
     // active, while this fixture drives a hijacked loop manually. This mirrors what
@@ -582,4 +597,77 @@ TEST_F(ConnectedVpnManagerTest, NetworkChangeRecordsRecoveryAttemptStart) {
     raise_client_event(vpn_client::EVENT_DISCONNECTED);
     ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
     ASSERT_GT(vpn->recovery.time.to_next, Millis{VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS} / 2);
+}
+
+// Check that an attempt to restore the session is limited in time: made while the network silently drops everything,
+// it must not delay the next one for the whole `timeout_ms`. But a slow network gets as much time as for a ping.
+TEST_F(ConnectedVpnManagerTest, RecoveryAttemptIsLimitedInTime) {
+    const Millis ping_timeout{vpn->upstream_config->location_ping_timeout_ms};
+    ASSERT_LT(ping_timeout, Millis{vpn->upstream_config->timeout_ms});
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    ASSERT_EQ(ping_timeout, test_mock::g_client.last_connect_timeout);
+
+    auto reconnect_after_ping = [this](Millis between_attempts) {
+        test_mock::g_client.last_connect_timeout.reset();
+        raise_client_event(vpn_client::EVENT_DISCONNECTED);
+        ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+        notify_network_change(VPN_NS_CONNECTED);
+        ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+        vpn->recovery.time.between_attempts = between_attempts;
+        ASSERT_NO_FATAL_FAILURE(answer_ping(/*is_quic*/ false));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(reconnect_after_ping(ping_timeout / 5));
+    ASSERT_EQ(ping_timeout, test_mock::g_client.last_connect_timeout);
+
+    // An attempt may take the whole interval between the attempts, but no longer than `timeout_ms`
+    ASSERT_NO_FATAL_FAILURE(reconnect_after_ping(2 * ping_timeout));
+    ASSERT_EQ(2 * ping_timeout, test_mock::g_client.last_connect_timeout);
+
+    vpn->upstream_config->timeout_ms = 1;
+    ASSERT_NO_FATAL_FAILURE(reconnect_after_ping(2 * ping_timeout));
+    ASSERT_EQ(Millis{1}, test_mock::g_client.last_connect_timeout);
+}
+
+struct ConnectedOverQuicVpnManagerTest : public ConnectingVpnManagerTest {
+    void SetUp() override {
+        ConnectingVpnManagerTest::SetUp();
+        ASSERT_NO_FATAL_FAILURE(answer_ping(/*is_quic*/ true));
+        ASSERT_EQ(VPN_UP_HTTP3, vpn->client.upstream_config.main_protocol.type);
+        ASSERT_NO_FATAL_FAILURE(complete_connect());
+    }
+
+    void complete_connect() {
+        // the upstream takes the connection established by the ping
+        vpn->client.quic_connector.reset();
+        vpn->client.endpoint_upstream = std::make_unique<TestUpstream>();
+        raise_client_event(vpn_client::EVENT_CONNECTED);
+        ASSERT_TRUE(wait_state(VPN_SS_CONNECTED));
+    }
+};
+
+// Check that an HTTP/3 session is restored as an HTTP/3 session: only a ping can establish a QUIC connection
+TEST_F(ConnectedOverQuicVpnManagerTest, RecoversOverQuic) {
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    ASSERT_NO_FATAL_FAILURE(answer_ping(/*is_quic*/ true));
+    ASSERT_EQ(VPN_UP_HTTP3, vpn->client.upstream_config.main_protocol.type);
+    ASSERT_NO_FATAL_FAILURE(complete_connect());
+}
+
+// Check that if only TCP works any more, the session is restored over HTTP/2, and from then on without a ping
+TEST_F(ConnectedOverQuicVpnManagerTest, RecoversOverHttp2IfPingFellBack) {
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    ASSERT_NO_FATAL_FAILURE(answer_ping(/*is_quic*/ false));
+    ASSERT_EQ(VPN_UP_HTTP2, vpn->client.upstream_config.main_protocol.type);
+    ASSERT_NO_FATAL_FAILURE(complete_connect());
+
+    test_mock::g_client.last_connect_timeout.reset();
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    ASSERT_TRUE(test_mock::g_client.last_connect_timeout.has_value()) << "must connect without a ping";
+    ASSERT_EQ(VPN_UP_HTTP2, vpn->client.upstream_config.main_protocol.type);
 }

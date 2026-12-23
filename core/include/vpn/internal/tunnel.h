@@ -57,10 +57,26 @@ struct Tunnel {
      *
      * A health check is always issued by `handle_wake()` (after resetting the `sleeping` flag),
      * regardless of this value. Otherwise, a health check is issued after opening a connection
-     * or sending data on the endpoint upstream if and only if the time since `last_health_check_at`
-     * is greater than or equal to `ag::VpnUpstreamConfig::timeout_ms` and the `sleeping` flag is not set.
+     * or sending data on the endpoint upstream if and only if the `sleeping` flag is not set and either
+     *     - the time since `last_health_check_at` is greater than or equal to
+     *       `ag::VpnUpstreamConfig::timeout_ms`, or
+     *     - the endpoint has been silent for `ENDPOINT_SILENCE_BEFORE_HEALTH_CHECK` since
+     *       `waiting_for_endpoint_since`, no health check has been issued during that time,
+     *       and the previous one can not be going on any more.
      */
     timeval last_health_check_at = {};
+
+    /**
+     * The time at which the client first tried to use the endpoint after the most recent response from it,
+     * as reported by `event_base_gettimeofday_cached()`. Not set if there has been no attempt since then.
+     */
+    std::optional<timeval> waiting_for_endpoint_since;
+
+    /**
+     * How long the endpoint may be silent while the client is trying to use it before its health is checked
+     * out of turn. Must be long enough for a busy network not to cause the check.
+     */
+    static constexpr Millis ENDPOINT_SILENCE_BEFORE_HEALTH_CHECK{5000};
 
     std::shared_ptr<VpnDnsResolver> dns_resolver;
     std::unordered_map<VpnDnsResolveId, DnsResolveWaiter> dns_resolve_waiters;
@@ -122,6 +138,7 @@ struct Tunnel {
      * If `sleeping` is `true`, a health check will not be issued, regardless of `force`.
      */
     void do_health_check(const std::shared_ptr<ServerUpstream> &upstream, bool force = false);
+    void register_endpoint_response(const std::shared_ptr<ServerUpstream> &upstream);
 
     /** Must be called before the system goes to sleep. */
     void handle_sleep();

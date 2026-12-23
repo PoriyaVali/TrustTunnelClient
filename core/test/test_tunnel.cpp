@@ -1,3 +1,4 @@
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -43,6 +44,7 @@ public:
     std::vector<uint64_t> connections;
     size_t last_send = 0;
     size_t total_sent = 0;
+    size_t health_checks = 0;
     TunnelAddress last_destination;
 
     TestUpstream()
@@ -88,6 +90,7 @@ public:
     void update_flow_control(uint64_t id, TcpFlowCtrlInfo info) override {
     }
     void do_health_check() override {
+        ++health_checks;
     }
     void cancel_health_check() override {
     }
@@ -268,6 +271,122 @@ TEST_F(TunnelTest, LocalhostConnection) {
     ClientConnectRequest event = {client_id, connection_protocol, &src, &dst};
     tun.listener_handler(client_listener, CLIENT_EVENT_CONNECT_REQUEST, &event);
     ASSERT_GT(bypass_upstream->connections.size(), 0);
+}
+
+class HealthCheckTest : public TunnelTest {
+public:
+    static constexpr Millis SILENCE = Tunnel::ENDPOINT_SILENCE_BEFORE_HEALTH_CHECK;
+
+    void SetUp() override {
+        TunnelTest::SetUp();
+
+        ASSERT_NO_FATAL_FAILURE(open_connection());
+        ASSERT_EQ(1, redirect_upstream->health_checks) << "the first one is always due";
+        tun.last_health_check_at = ago(vpn.upstream_config.timeout - Secs{1});
+    }
+
+    /** Request a connection through the endpoint */
+    void open_connection() {
+        uint64_t client_id = vpn.listener_conn_id_generator.get();
+        ASSERT_NO_FATAL_FAILURE(raise_client_connection(client_id));
+        size_t size_before = redirect_upstream->connections.size();
+        tun.complete_connect_request(client_id, tun.finalize_connect_action({client_id, VPN_CA_DEFAULT, "some", 1}));
+        ASSERT_GT(redirect_upstream->connections.size(), size_before);
+    }
+
+    void raise_opened(const std::shared_ptr<TestUpstream> &upstream) {
+        tun.upstream_handler(upstream, SERVER_EVENT_CONNECTION_OPENED, &upstream->connections.back());
+    }
+
+    static timeval ago(Millis period) {
+        timeval now{};
+        evutil_gettimeofday(&now, nullptr);
+        timeval diff = ms_to_timeval(static_cast<uint32_t>(period.count()));
+        timeval then{};
+        evutil_timersub(&now, &diff, &then);
+        return then;
+    }
+};
+
+// Check that if the endpoint is silent while the client is trying to use it, its health is checked out of turn, once
+TEST_F(HealthCheckTest, OutOfTurnIfEndpointIsSilent) {
+    tun.waiting_for_endpoint_since = ago(SILENCE - Secs{1});
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_EQ(1, redirect_upstream->health_checks) << "too early";
+
+    tun.waiting_for_endpoint_since = ago(SILENCE);
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_EQ(2, redirect_upstream->health_checks);
+
+    // The silence goes on
+    tun.last_health_check_at = ago(vpn.upstream_config.timeout - Secs{1});
+    tun.waiting_for_endpoint_since = ago(vpn.upstream_config.timeout);
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_EQ(2, redirect_upstream->health_checks);
+
+    // The regular ones go on
+    tun.last_health_check_at = ago(vpn.upstream_config.timeout);
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_EQ(3, redirect_upstream->health_checks);
+}
+
+// Check that the health check which is going on is not replaced with a new one: that would put off its result
+TEST_F(HealthCheckTest, NotOutOfTurnIfAnotherIsGoingOn) {
+    tun.waiting_for_endpoint_since = ago(SILENCE);
+    tun.last_health_check_at = ago(vpn.upstream_config.health_check_timeout - Secs{1});
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_EQ(1, redirect_upstream->health_checks);
+}
+
+// Check that no health check is issued out of turn if the endpoint answers, or if the client was not using it
+TEST_F(HealthCheckTest, NotOutOfTurnIfEndpointAnswers) {
+    const std::function<void()> answers[] = {
+            [this] {
+                raise_opened(redirect_upstream);
+            },
+            [this] {
+                uint8_t data[] = {1};
+                ServerReadEvent event = {redirect_upstream->connections.back(), data, std::size(data), 0};
+                tun.upstream_handler(redirect_upstream, SERVER_EVENT_READ, &event);
+            },
+            [this] {
+                IcmpEchoReply reply{};
+                tun.upstream_handler(redirect_upstream, SERVER_EVENT_ECHO_REPLY, &reply);
+            },
+    };
+    for (size_t i = 0; i < std::size(answers); ++i) {
+        tun.waiting_for_endpoint_since = ago(SILENCE);
+        answers[i]();
+        ASSERT_FALSE(tun.waiting_for_endpoint_since.has_value()) << i;
+        ASSERT_NO_FATAL_FAILURE(open_connection());
+        ASSERT_TRUE(tun.waiting_for_endpoint_since.has_value()) << i;
+        ASSERT_EQ(1, redirect_upstream->health_checks) << i;
+    }
+}
+
+// Check that events which are raised without the endpoint having answered are not taken for its answers
+TEST_F(HealthCheckTest, OutOfTurnIfOnlyOthersAnswer) {
+    // UDP connections are opened locally
+    connection_protocol = IPPROTO_UDP;
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    tun.waiting_for_endpoint_since = ago(SILENCE);
+    raise_opened(redirect_upstream);
+    ASSERT_TRUE(tun.waiting_for_endpoint_since.has_value());
+
+    // Direct connections do not go through the endpoint
+    dst = SocketAddress("127.0.0.1:443");
+    ClientConnectRequest event = {vpn.listener_conn_id_generator.get(), IPPROTO_TCP, &src, &dst};
+    tun.listener_handler(client_listener, CLIENT_EVENT_CONNECT_REQUEST, &event);
+    ASSERT_GT(bypass_upstream->connections.size(), 0);
+    raise_opened(bypass_upstream);
+    ASSERT_TRUE(tun.waiting_for_endpoint_since.has_value());
+}
+
+// Check that a new session does not inherit the silence of the lost one
+TEST_F(HealthCheckTest, NotOutOfTurnInNewSession) {
+    tun.waiting_for_endpoint_since = ago(SILENCE);
+    tun.on_before_endpoint_disconnect(redirect_upstream.get());
+    ASSERT_FALSE(tun.waiting_for_endpoint_since.has_value());
 }
 
 class MigrationTest : public TunnelTest {

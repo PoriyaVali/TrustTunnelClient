@@ -1,6 +1,8 @@
 #include "http2_upstream.h"
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <string_view>
 #include <vector>
 
@@ -883,6 +885,12 @@ size_t Http2Upstream::connections_num() const {
 void Http2Upstream::do_health_check(bool need_result) {
     m_health_check_info.reset(); // Forget about the current health check.
 
+    // The request will have to wait until the data which has already been written to the socket is delivered.
+    TcpSendQueueInfo queue = {};
+    if (m_socket != nullptr) {
+        queue = tcp_socket_get_send_queue_info(m_socket.get()).value_or(TcpSendQueueInfo{});
+    }
+
     std::optional<uint32_t> stream_id = send_connect_request(NON_ID, &HEALTH_CHECK_HOST, "");
     if (!stream_id.has_value()) {
         m_health_check_info = HealthCheckInfo{
@@ -906,23 +914,61 @@ void Http2Upstream::do_health_check(bool need_result) {
         return;
     }
 
-    m_health_check_info = HealthCheckInfo{
+    schedule_health_check_timeout(m_health_check_info.emplace(HealthCheckInfo{
             .stream_id = stream_id.value(),
-            .timeout_task_id = event_loop::schedule(this->vpn->parameters.ev_loop,
-                    {
-                            this,
-                            [](void *arg, TaskId) {
-                                auto *self = (Http2Upstream *) arg;
-                                bool need_result = self->m_health_check_info.has_value()
-                                        ? self->m_health_check_info->need_result
-                                        : true;
-                                self->m_health_check_info.reset();
-                                VpnError e = {VPN_EC_ERROR, "Health check has timed out"};
-                                self->report_health_check_error(need_result, e);
-                            },
+            .need_result = need_result,
+            .waiting_since = SteadyClock::now(),
+            .acked_bytes = queue.acked_bytes,
+            .request_offset = queue.acked_bytes + queue.queued_bytes,
+    }));
+}
+
+void Http2Upstream::schedule_health_check_timeout(HealthCheckInfo &info) {
+    // Until the endpoint gets the request, look at the progress more often to know when that happens.
+    constexpr int LOOKS_PER_TIMEOUT = 10;
+    const Millis timeout = this->vpn->upstream_config.health_check_timeout;
+    auto left = std::max(std::chrono::ceil<Millis>(info.waiting_since + timeout - SteadyClock::now()), Millis{});
+    if (info.acked_bytes < info.request_offset) {
+        left = std::min(left, timeout / LOOKS_PER_TIMEOUT);
+    }
+
+    info.timeout_task_id = event_loop::schedule(this->vpn->parameters.ev_loop,
+            {
+                    this,
+                    [](void *arg, TaskId) {
+                        auto *self = (Http2Upstream *) arg;
+                        self->on_health_check_timeout();
                     },
-                    this->vpn->upstream_config.health_check_timeout),
-    };
+            },
+            left);
+}
+
+void Http2Upstream::on_health_check_timeout() {
+    if (!m_health_check_info.has_value()) {
+        return;
+    }
+
+    HealthCheckInfo &info = m_health_check_info.value();
+    info.timeout_task_id.release();
+    auto now = SteadyClock::now();
+
+    // The connection is alive, just slow, as long as the endpoint keeps receiving the data sent before the request.
+    if (info.acked_bytes < info.request_offset && m_socket != nullptr) {
+        auto queue = tcp_socket_get_send_queue_info(m_socket.get()).value_or(TcpSendQueueInfo{});
+        if (queue.acked_bytes > info.acked_bytes) {
+            info.acked_bytes = queue.acked_bytes;
+            info.waiting_since = now;
+        }
+    }
+
+    if (now - info.waiting_since < this->vpn->upstream_config.health_check_timeout) {
+        schedule_health_check_timeout(info);
+        return;
+    }
+
+    bool need_result = info.need_result;
+    m_health_check_info.reset();
+    report_health_check_error(need_result, {VPN_EC_ERROR, "Health check has timed out"});
 }
 
 void Http2Upstream::cancel_health_check() {

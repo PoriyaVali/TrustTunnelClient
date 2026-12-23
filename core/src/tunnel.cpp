@@ -622,6 +622,11 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
             break;
         }
 
+        // UDP connections are opened without waiting for the endpoint
+        if (conn->proto != IPPROTO_UDP) {
+            this->register_endpoint_response(upstream);
+        }
+
         switch (conn->state) {
         case CONNS_WAITING_RESPONSE: {
             log_conn(this, conn, dbg, "Successfully made tunnel ({})",
@@ -707,6 +712,7 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
     }
     case SERVER_EVENT_READ: {
         auto *event = (ServerReadEvent *) data;
+        this->register_endpoint_response(upstream);
 
         VpnConnection *conn = vpn_connection_get_by_id(this->connections.by_server_id, event->id);
         if (conn == nullptr) {
@@ -894,6 +900,7 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
     }
     case SERVER_EVENT_ECHO_REPLY: {
         auto &reply = *(IcmpEchoReply *) data;
+        this->register_endpoint_response(upstream);
         switch (this->icmp_manager.register_reply(reply)) {
         case IM_MSGS_PASS:
             this->vpn->client_listener->process_icmp_reply(reply);
@@ -1466,6 +1473,7 @@ void Tunnel::on_before_endpoint_disconnect(ServerUpstream *upstream) {
     }
 
     this->endpoint_upstream_connected = false;
+    this->waiting_for_endpoint_since.reset();
 }
 
 void Tunnel::on_after_endpoint_disconnect(ServerUpstream *upstream) { // NOLINT(readability-make-member-function-const)
@@ -1954,11 +1962,16 @@ void Tunnel::do_health_check(const std::shared_ptr<ServerUpstream> &upstream, bo
 
     // Check the time constraint.
     if (!force) {
-        auto now_ms = timeval_to_ms(now_tv);
-        auto last_ms = timeval_to_ms(this->last_health_check_at);
-        if (now_ms < last_ms
-                || int64_t(now_ms - last_ms)
-                        < std::chrono::duration_cast<Millis>(this->vpn->upstream_config.timeout).count()) {
+        if (!this->waiting_for_endpoint_since.has_value()) {
+            this->waiting_for_endpoint_since = now_tv;
+        }
+        auto now = Millis{timeval_to_ms(now_tv)};
+        auto last_check = Millis{timeval_to_ms(this->last_health_check_at)};
+        auto waiting_since = Millis{timeval_to_ms(*this->waiting_for_endpoint_since)};
+        // Check out of turn only once per silence, and not while another check may be going on: that would cancel it.
+        bool is_out_of_turn = last_check < waiting_since && now - waiting_since >= ENDPOINT_SILENCE_BEFORE_HEALTH_CHECK
+                && now - last_check >= this->vpn->upstream_config.health_check_timeout;
+        if (now < last_check || (now - last_check < this->vpn->upstream_config.timeout && !is_out_of_turn)) {
             return;
         }
     }
@@ -1966,6 +1979,12 @@ void Tunnel::do_health_check(const std::shared_ptr<ServerUpstream> &upstream, bo
     upstream->do_health_check();
     this->last_health_check_at = now_tv;
     log_tun(this, dbg, "Health check issued");
+}
+
+void Tunnel::register_endpoint_response(const std::shared_ptr<ServerUpstream> &upstream) {
+    if (upstream == this->vpn->endpoint_upstream) {
+        this->waiting_for_endpoint_since.reset();
+    }
 }
 
 void Tunnel::handle_sleep() {

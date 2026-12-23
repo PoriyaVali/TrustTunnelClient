@@ -228,6 +228,8 @@ typedef struct {
     VpnLocation location;
     /**
      * Time out value for VPN endpoints addresses ping operation.
+     * An attempt to restore a lost session is given as much time, unless the interval between the attempts is longer
+     * or `timeout_ms` is shorter.
      * If 0, `DEFAULT_LOCATION_PING_TIMEOUT_MS` will be assigned.
      */
     uint32_t location_ping_timeout_ms;
@@ -240,9 +242,12 @@ typedef struct {
     uint32_t timeout_ms;
     /**
      * The library checks if the connection to the VPN endpoint is healthy at various
-     * points in time, but not more frequently than every `timeout_ms` milliseconds.
+     * points in time, but not more frequently than every `timeout_ms` milliseconds, unless the
+     * endpoint has been silent for several seconds while the client is trying to use it.
      * If the healthiness of the connection can not be confirmed within `health_check_timeout_ms`,
-     * recovery is started. Setting the value of this option too low will incur spurious reconnects
+     * recovery is started. On Linux and Android, this does not include the time it takes to deliver
+     * the data sent over the same HTTP/2 connection before the check.
+     * Setting the value of this option too low will incur spurious reconnects
      * if the network is slow or unreliable. Setting it too high will worsen the user experience
      * in case of a NAT rebinding or a similar issue.
      * If 0, the default value of `VPN_DEFAULT_HEALTH_CHECK_TIMEOUT_MS` will be used.
