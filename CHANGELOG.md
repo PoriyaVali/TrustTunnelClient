@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is now checked at once, an attempt to restore the session is limited by the
   location ping timeout (it used to take the whole `timeout_ms`, 30 seconds by
   default), and an HTTP/3 session is restored over HTTP/3 instead of HTTP/2.
+- Fixed a crash of the Android client on start if its configuration is not valid
+  TOML.
 
 ### Security
 
