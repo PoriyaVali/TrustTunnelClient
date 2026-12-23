@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed healthy sessions over HTTP/2 being dropped during uploads over a slow
+  connection (on Linux and Android): the connection is no longer considered
+  dead while it is still delivering the data. Also, if an additional connection
+  to the endpoint is dead, only that connection is dropped, not the session.
+
 ### Security
 
 ## [1.3.0] - 2026-11-19

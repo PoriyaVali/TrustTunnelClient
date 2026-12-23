@@ -242,7 +242,9 @@ typedef struct {
      * The library checks if the connection to the VPN endpoint is healthy at various
      * points in time, but not more frequently than every `timeout_ms` milliseconds.
      * If the healthiness of the connection can not be confirmed within `health_check_timeout_ms`,
-     * recovery is started. Setting the value of this option too low will incur spurious reconnects
+     * recovery is started. On Linux and Android, this does not include the time it takes to deliver
+     * the data sent over the same HTTP/2 connection before the check.
+     * Setting the value of this option too low will incur spurious reconnects
      * if the network is slow or unreliable. Setting it too high will worsen the user experience
      * in case of a NAT rebinding or a similar issue.
      * If 0, the default value of `VPN_DEFAULT_HEALTH_CHECK_TIMEOUT_MS` will be used.

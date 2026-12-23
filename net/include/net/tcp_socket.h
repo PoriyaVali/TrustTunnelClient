@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <variant>
 
 #include "vpn/platform.h" // Unbreak Windows builddows
@@ -181,6 +182,17 @@ TcpFlowCtrlInfo tcp_socket_flow_control_info(const TcpSocket *socket);
  * Get statistics for underlying socket
  */
 VpnConnectionStats tcp_socket_get_stats(const TcpSocket *socket);
+
+struct TcpSendQueueInfo {
+    uint64_t acked_bytes;  // the number of bytes the peer has acknowledged since the connection was established
+    uint64_t queued_bytes; // the number of bytes which have been written, but not acknowledged by the peer yet
+};
+
+/**
+ * Get information about the data written to the socket
+ * @return Some info if successful, nullopt if failed or if it is not supported (it is on Linux and Android only)
+ */
+std::optional<TcpSendQueueInfo> tcp_socket_get_send_queue_info(const TcpSocket *socket);
 
 /**
  * Get NID of the group function used for key exchange

@@ -17,6 +17,11 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#ifdef __linux__
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
+#endif
+
 #include "common/logger.h"
 #include "common/net_utils.h"
 #include "common/socket_address.h"
@@ -820,6 +825,31 @@ VpnConnectionStats tcp_socket_get_stats(const TcpSocket *socket) {
             ti.tcpi_segs_out, ti.tcpi_lost, stats.packet_loss_ratio, ti.tcpi_retrans);
 
     return stats;
+}
+
+std::optional<TcpSendQueueInfo> tcp_socket_get_send_queue_info(const TcpSocket *socket) {
+    evutil_socket_t fd = tcp_socket_get_fd(socket);
+    struct tcp_info ti = {};
+    int kernel_queue_size = 0;
+    if (0 != get_tcp_info(fd, &ti) || 0 != ioctl(fd, SIOCOUTQ, &kernel_queue_size)) {
+        int err = evutil_socket_geterror(fd);
+        log_sock(socket, dbg, "Failed to get send queue info from system: {} ({})", evutil_socket_error_to_string(err),
+                err);
+        return std::nullopt;
+    }
+
+    TcpSendQueueInfo info = {.acked_bytes = ti.tcpi_bytes_acked, .queued_bytes = uint64_t(kernel_queue_size)};
+    // A TLS socket consists of two bufferevents, one on top of the other
+    for (bufferevent *bev = socket->bev; bev != nullptr; bev = bufferevent_get_underlying(bev)) {
+        info.queued_bytes += evbuffer_get_length(bufferevent_get_output(bev));
+    }
+    return info;
+}
+
+#else // __linux__
+
+std::optional<TcpSendQueueInfo> tcp_socket_get_send_queue_info(const TcpSocket *) {
+    return std::nullopt;
 }
 
 #endif // __linux__
